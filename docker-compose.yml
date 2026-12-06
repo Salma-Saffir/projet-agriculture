@@ -1,5 +1,4 @@
-
-services:
+﻿services:
   mosquitto:
     image: eclipse-mosquitto:2.0
     container_name: mosquitto
@@ -13,7 +12,7 @@ services:
     restart: unless-stopped
 
   kafka:
-    image: bitnamilegacy/kafka:3.6
+    image: bitnamilegacy/kafka:3.8
     container_name: kafka
     ports:
       - "9092:9092"
@@ -35,10 +34,54 @@ services:
       - agri-net
     restart: unless-stopped
 
-volumes:
-  mosquitto_data:
-  kafka_data:
+  minio:
+    image: pgsty/minio:latest
+    container_name: minio
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    command: server /data --console-address ":9001"
+    volumes:
+      - minio_data:/data
+    networks:
+      - agri-net
+    restart: unless-stopped
+
+  spark-master:
+    image: apache/spark:3.5.1
+    container_name: spark-master
+    command: /opt/spark/bin/spark-class org.apache.spark.deploy.master.Master
+    ports:
+      - "8080:8080"
+      - "7077:7077"
+    volumes:
+      - ./app:/opt/spark/work-dir/app
+      - ./data:/opt/spark/work-dir/data
+    networks:
+      - agri-net
+    restart: unless-stopped
+
+  spark-worker:
+    image: apache/spark:3.5.1
+    container_name: spark-worker
+    command: /opt/spark/bin/spark-class org.apache.spark.deploy.worker.Worker spark://spark-master:7077
+    depends_on:
+      - spark-master
+    volumes:
+      - ./app:/opt/spark/work-dir/app
+      - ./data:/opt/spark/work-dir/data
+    networks:
+      - agri-net
+    restart: unless-stopped
 
 networks:
   agri-net:
     driver: bridge
+
+volumes:
+  mosquitto_data:
+  kafka_data:
+  minio_data:
