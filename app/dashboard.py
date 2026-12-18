@@ -1,8 +1,10 @@
 from datetime import datetime
 import io
+import os
 import boto3
 import pandas as pd
 import streamlit as st
+from botocore.exceptions import ClientError, EndpointConnectionError
 
 # Configuration de la page Streamlit
 st.set_page_config(
@@ -12,22 +14,23 @@ st.set_page_config(
 )
 
 st.title("🌱 Dashboard Agriculture de Précision — Couche Gold")
-st.caption("Pipeline Lakehouse : MQTT → Kafka → Spark / Hudi / MLlib → MinIO Gold")
+st.caption("Pipeline Lakehouse : MQTT → Kafka → Spark / Hudi / MLlib → MinIO Gold → Dashboard")
 
 # Paramètres de connexion à MinIO (API compatible S3)
-MINIO_ENDPOINT = "http://localhost:9000"
-MINIO_ACCESS_KEY = "minioadmin"
-MINIO_SECRET_KEY = "minioadmin"
+# En local : 127.0.0.1:9000 ; dans Docker : http://minio:9000 (via l'environnement)
+MINIO_ENDPOINT = os.getenv("MINIO_ENDPOINT", "http://127.0.0.1:9000")
+MINIO_ACCESS_KEY = os.getenv("MINIO_ACCESS_KEY", "minioadmin")
+MINIO_SECRET_KEY = os.getenv("MINIO_SECRET_KEY", "minioadmin")
 GOLD_BUCKET = "gold"
-GOLD_PREFIX = "parcelles_gold/"
+GOLD_PREFIX = "parcelles_gold_dashboard/"
 
 # Seuil critique d'humidité du sol (%)
-SEUIL_IRRIGATION = 40.0
+SEUIL_IRRIGATION = 49.0
 
 
 @st.cache_data(ttl=15)
 def load_gold_data() -> tuple[pd.DataFrame, str]:
-    """Lit les fichiers Parquet de la couche Gold depuis MinIO."""
+    """Lit l'export Parquet Gold (généré depuis la table Hudi) depuis MinIO."""
     s3 = boto3.client(
         "s3",
         endpoint_url=MINIO_ENDPOINT,
@@ -36,12 +39,16 @@ def load_gold_data() -> tuple[pd.DataFrame, str]:
     )
 
     paginator = s3.get_paginator("list_objects_v2")
-    parquet_keys = [
-        obj["Key"]
-        for page in paginator.paginate(Bucket=GOLD_BUCKET, Prefix=GOLD_PREFIX)
-        for obj in page.get("Contents", [])
-        if obj["Key"].endswith(".parquet")
-    ]
+    try:
+        parquet_keys = [
+            obj["Key"]
+            for page in paginator.paginate(Bucket=GOLD_BUCKET, Prefix=GOLD_PREFIX)
+            for obj in page.get("Contents", [])
+            if obj["Key"].endswith(".parquet")
+        ]
+    except (EndpointConnectionError, ClientError):
+        # MinIO arrêté ou bucket absent : le dashboard affiche un message clair
+        return pd.DataFrame(), datetime.now().strftime("%H:%M:%S")
 
     if not parquet_keys:
         return pd.DataFrame(), datetime.now().strftime("%H:%M:%S")
@@ -70,7 +77,10 @@ with col_time:
     st.caption(f"🕒 Dernière lecture depuis MinIO : **{last_updated}** (cache TTL : 15s)")
 
 if df_gold.empty:
-    st.warning("Aucune donnée trouvée dans la couche Gold (`s3a://gold/parcelles_gold/`).")
+    st.warning(
+        "Export Gold introuvable : vérifiez que MinIO est démarré, "
+        "puis lancez le DAG Airflow pour générer `s3a://gold/parcelles_gold_dashboard/`."
+    )
     st.stop()
 
 # Barre latérale (Sidebar) : Filtres interactifs
@@ -100,6 +110,7 @@ if df_filtered.empty:
 
 # 1. KPIs globaux
 st.subheader("📌 Indicateurs Globaux")
+st.caption("Moyennes calculées sur les lignes Gold affichées après filtrage.")
 k1, k2, k3, k4 = st.columns(4)
 k1.metric("Parcelles affichées", df_filtered["parcel_id"].nunique())
 k2.metric("Humidité du sol moy. (%)", f"{df_filtered['soil_moisture_pct'].mean():.2f} %")
@@ -108,10 +119,20 @@ k4.metric("pH moyen du sol", f"{df_filtered['ph'].mean():.2f}")
 
 st.divider()
 
-# 2. Recommandation de culture et état d'irrigation par parcelle
-st.subheader("🌾 Recommandation de culture & État hydrique par parcelle")
-cols = st.columns(min(4, max(1, len(df_filtered))))
-for idx, (_, row) in enumerate(df_filtered.iterrows()):
+# 2. Recommandation actuelle par parcelle (dernière mesure uniquement)
+st.subheader("🌾 Recommandation actuelle par parcelle (dernière mesure)")
+st.caption(
+    "Culture recommandée par le modèle MLlib à la date la plus récente de chaque parcelle. "
+    f"Irrigation conseillée si l'humidité du sol est inférieure à {SEUIL_IRRIGATION:.0f} %."
+)
+df_latest = (
+    df_filtered.sort_values("date")
+    .groupby("parcel_id", as_index=False)
+    .tail(1)
+    .sort_values("parcel_id")
+)
+cols = st.columns(min(4, max(1, len(df_latest))))
+for idx, (_, row) in enumerate(df_latest.iterrows()):
     etat_eau = "⚠️ Irrigation conseillée" if row["soil_moisture_pct"] < SEUIL_IRRIGATION else "✅ Humidité optimale"
     with cols[idx % len(cols)]:
         st.info(
@@ -125,6 +146,7 @@ st.divider()
 
 # 3. Graphiques comparatifs par parcelle
 st.subheader("📈 Analyse comparative des parcelles")
+st.caption("Valeurs moyennes par parcelle sur les dates affichées.")
 chart_df = df_filtered.groupby("parcel_id", as_index=True)[
     ["N", "P", "K", "soil_moisture_pct", "humidity", "temperature"]
 ].mean()
@@ -140,6 +162,17 @@ with c2:
 
 st.divider()
 
-# 4. Tableau détaillé Gold
+# 4. Tendances dans le temps
+st.subheader("📉 Tendances dans le temps")
+st.caption("Évolution de l'humidité du sol par parcelle entre les dates disponibles dans Gold.")
+trend_df = df_filtered.pivot_table(
+    index="date", columns="parcel_id", values="soil_moisture_pct"
+)
+st.line_chart(trend_df, width="stretch")
+
+st.divider()
+
+# 5. Tableau détaillé Gold
 st.subheader("📊 Données agrégées par parcelle (Couche Gold)")
+st.caption("Une ligne par parcelle et par date, clé Gold : parcel_id + date.")
 st.dataframe(df_filtered, width="stretch")
