@@ -1,2 +1,6 @@
 paho-mqtt==2.1.0
 kafka-python-ng==2.2.3
+streamlit
+boto3
+pyarrow
+pandas

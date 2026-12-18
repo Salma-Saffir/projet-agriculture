@@ -60,6 +60,7 @@
     volumes:
       - ./app:/opt/spark/work-dir/app
       - ./data:/opt/spark/work-dir/data
+      - spark_ivy:/tmp/.ivy2
     networks:
       - agri-net
     restart: unless-stopped
@@ -70,9 +71,61 @@
     command: /opt/spark/bin/spark-class org.apache.spark.deploy.worker.Worker spark://spark-master:7077
     depends_on:
       - spark-master
+    environment:
+      SPARK_WORKER_CORES: "1"
+      SPARK_WORKER_MEMORY: "1g"
     volumes:
       - ./app:/opt/spark/work-dir/app
       - ./data:/opt/spark/work-dir/data
+      - spark_ivy:/tmp/.ivy2
+    networks:
+      - agri-net
+    restart: unless-stopped
+
+  airflow:
+    image: apache/airflow:2.9.3-python3.11
+    container_name: airflow
+    command: bash -c "rm -f /opt/airflow/*.pid && exec airflow standalone"
+    ports:
+      - "8081:8080"
+    environment:
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "false"
+      AIRFLOW__WEBSERVER__WORKERS: "1"
+      _AIRFLOW_WWW_USER_USERNAME: admin
+      _AIRFLOW_WWW_USER_PASSWORD: admin
+      _PIP_ADDITIONAL_REQUIREMENTS: "docker boto3"
+    volumes:
+      - ./dags:/opt/airflow/dags
+      - /var/run/docker.sock:/var/run/docker.sock
+      - airflow_data:/opt/airflow
+    group_add:
+      - "0"
+    depends_on:
+      - minio
+      - spark-master
+    networks:
+      - agri-net
+    restart: unless-stopped
+
+  streamlit:
+    image: python:3.11-slim
+    container_name: streamlit-dashboard
+    working_dir: /app
+    command: >
+      sh -c "pip install --no-cache-dir -r requirements.txt &&
+             streamlit run app/dashboard.py --server.port=8501 --server.address=0.0.0.0"
+    ports:
+      - "8501:8501"
+    environment:
+      MINIO_ENDPOINT: http://minio:9000
+      MINIO_ACCESS_KEY: minioadmin
+      MINIO_SECRET_KEY: minioadmin
+    volumes:
+      - ./app:/app/app
+      - ./requirements.txt:/app/requirements.txt
+    depends_on:
+      - minio
     networks:
       - agri-net
     restart: unless-stopped
@@ -85,3 +138,5 @@ volumes:
   mosquitto_data:
   kafka_data:
   minio_data:
+  spark_ivy:
+  airflow_data:
